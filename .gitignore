@@ -1,0 +1,8 @@
+/target
+/dist
+/data
+progress.json
+*.zip
+*.log
+.DS_Store
+Thumbs.db

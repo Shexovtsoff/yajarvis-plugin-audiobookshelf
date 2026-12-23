@@ -1,0 +1,72 @@
+{
+  "id": "audiobookshelf",
+  "name": "Audiobookshelf",
+  "version": "0.1.0",
+  "description": "Потоковые аудиокниги из Audiobookshelf с обложками, главами, синхронизацией прогресса и умным возвратом после паузы",
+  "author": "Shexovtsoff",
+  "homepage": "https://github.com/Shexovtsoff/yajarvis-plugin-audiobookshelf",
+  "kind": "rust",
+  "main": "plugin",
+  "arch": "arm64",
+  "api": 2,
+  "category": "media",
+  "icon": "list",
+  "min_core": "0.11.2",
+  "reboot_on_update": false,
+  "provides": ["music", "tools", "commands"],
+  "permissions": ["music.pcm", "tools", "commands"],
+  "settings": [
+    {
+      "key": "abs_url",
+      "label": "Адрес сервера Audiobookshelf",
+      "type": "text",
+      "required": true,
+      "hint": "Например: http://192.168.1.10:13378 (без слэша в конце)."
+    },
+    {
+      "key": "abs_token",
+      "label": "API-ключ (токен)",
+      "type": "password",
+      "required": true,
+      "hint": "Создаётся в Audiobookshelf: Settings → API Keys (или Settings → Users → API Token)."
+    },
+    {
+      "key": "abs_library",
+      "label": "Библиотека (необязательно)",
+      "type": "text",
+      "hint": "Название или ID библиотеки книг. Если пусто — выбирается первая библиотека типа Books."
+    },
+    {
+      "key": "pause_rewind_sec",
+      "label": "Умный возврат",
+      "type": "number",
+      "min": 0,
+      "max": 60,
+      "step": 1,
+      "unit": " с",
+      "default": 5,
+      "hint": "На сколько секунд отматывать назад после паузы, чтобы не потерять начало фразы (0–60 с)."
+    },
+    {
+      "key": "volume",
+      "label": "Громкость аудиокниг",
+      "type": "number",
+      "min": 0,
+      "max": 100,
+      "step": 5,
+      "unit": "%",
+      "default": 100,
+      "hint": "Дополнительный множитель к общей «Громкости музыки» (0–100%)."
+    }
+  ],
+  "actions": [
+    {
+      "id": "check-connection",
+      "label": "Проверить подключение"
+    },
+    {
+      "id": "refresh",
+      "label": "Обновить список книг"
+    }
+  ]
+}
