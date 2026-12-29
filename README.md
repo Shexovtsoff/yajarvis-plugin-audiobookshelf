@@ -62,6 +62,8 @@
 
 ```sh
 PLUGIN_ARCHES=arm64 RUN_TESTS=1 ./build.sh
+# Станции на Android (вместо zig нужен ANDROID_NDK_HOME)
+PLUGIN_ARCHES=android-arm64 ./build.sh
 ```
 
 Релизы для `arm64` и `armv7` автоматически тестируются и собираются в GitHub Actions (`.github/workflows/release.yml`) по тегу `v*`.
