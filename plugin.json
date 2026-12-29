@@ -1,7 +1,7 @@
 {
   "id": "audiobookshelf",
   "name": "Audiobookshelf",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Потоковые аудиокниги из Audiobookshelf с обложками, главами, синхронизацией прогресса и умным возвратом после паузы",
   "author": "Shexovtsoff",
   "homepage": "https://github.com/Shexovtsoff/yajarvis-plugin-audiobookshelf",
@@ -10,11 +10,21 @@
   "arch": "arm64",
   "api": 2,
   "category": "media",
+  "types": ["music", "tools", "widget"],
   "icon": "list",
   "min_core": "0.11.3",
   "reboot_on_update": false,
   "provides": ["music", "tools", "commands"],
   "permissions": ["music.pcm", "tools", "commands"],
+  "widgets": [
+    {
+      "id": "library",
+      "title": "Аудиокниги",
+      "description": "Текущая книга, прогресс и быстрое управление",
+      "default_size": "sm",
+      "refresh_s": 30
+    }
+  ],
   "settings": [
     {
       "key": "abs_url",

@@ -16,7 +16,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audiobookshelf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -510,6 +510,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jarvis-plugin-sdk"
 version = "0.1.0"
+source = "git+https://github.com/newfpv/YaJarvis?tag=v0.11.2#e07a6c2e624bd7d67612d26fe8131f1c25290725"
 dependencies = [
  "serde_json",
  "tokio",

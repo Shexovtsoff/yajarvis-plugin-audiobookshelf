@@ -28,6 +28,13 @@ const LOCAL_SAVE_EVERY: Duration = Duration::from_secs(5);
 const SERVER_SYNC_EVERY: Duration = Duration::from_secs(15);
 const DEFAULT_SEEK_STEP_SEC: f64 = 30.0;
 const MAX_CACHED_COVERS: usize = 48;
+const BOOK_ORDER_FILE: &str = "book_order.json";
+const LIBRARY_RETRY_DELAYS_SEC: &[u64] = &[2, 5, 10, 20, 30];
+
+fn library_retry_delay(attempt: usize) -> Duration {
+    let idx = attempt.saturating_sub(1).min(LIBRARY_RETRY_DELAYS_SEC.len() - 1);
+    Duration::from_secs(LIBRARY_RETRY_DELAYS_SEC[idx])
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -53,6 +60,7 @@ struct State {
     phase: Phase,
     error: String,
     generation: u64,
+    library_gen: u64,
     cancel: Option<Arc<AtomicBool>>,
     seek_req: Option<Arc<Mutex<Option<f64>>>>,
     task: Option<JoinHandle<()>>,
@@ -77,6 +85,7 @@ impl Default for State {
             phase: Phase::Idle,
             error: String::new(),
             generation: 0,
+            library_gen: 0,
             cancel: None,
             seek_req: None,
             task: None,
@@ -314,6 +323,7 @@ fn build_remote_state(st: &State) -> Value {
         "playing": st.phase == Phase::Playing,
         "active": active,
         "paused": st.phase == Phase::Paused,
+        "mixed": true,
         "proposal": false,
         "personal_search": false,
         "repeat": false,
@@ -321,6 +331,121 @@ fn build_remote_state(st: &State) -> Value {
         "pos": if active { (st.pos * 10.0).round() / 10.0 } else { 0.0 },
         "status": status
     })
+}
+
+fn load_book_order(data_dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(data_dir.join(BOOK_ORDER_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_book_order(data_dir: &std::path::Path, ids: &[String]) {
+    if let Ok(raw) = serde_json::to_string_pretty(ids) {
+        let _ = std::fs::write(data_dir.join(BOOK_ORDER_FILE), raw);
+    }
+}
+
+fn apply_saved_book_order(books: Vec<AbsBook>, saved_ids: &[String]) -> Vec<AbsBook> {
+    if saved_ids.is_empty() || books.len() < 2 {
+        return books;
+    }
+    let mut remaining = books;
+    let mut ordered = Vec::with_capacity(remaining.len());
+    for id in saved_ids {
+        if let Some(pos) = remaining.iter().position(|b| b.id == *id) {
+            ordered.push(remaining.remove(pos));
+        }
+    }
+    ordered.extend(remaining);
+    ordered
+}
+
+fn showing_chapters(st: &State) -> bool {
+    st.phase != Phase::Idle
+        && st
+            .current_book_id
+            .as_deref()
+            .and_then(|id| st.chapters_cache.get(id))
+            .is_some_and(|chs| chs.len() > 1)
+}
+
+fn visible_book_indices(books: &[AbsBook], current_book_id: Option<&str>, active: bool) -> Vec<usize> {
+    books
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !active || Some(b.id.as_str()) != current_book_id)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn reorder_visible_books(
+    books: &mut [AbsBook],
+    current_book_id: Option<&str>,
+    active: bool,
+    index: usize,
+    to: usize,
+    expected: &str,
+    target: &str,
+) -> Result<bool, String> {
+    let slots = visible_book_indices(books, current_book_id, active);
+    if slots.is_empty() {
+        return Err("Очередь пуста.".into());
+    }
+    let (Some(&from_slot), Some(&to_slot)) = (slots.get(index), slots.get(to)) else {
+        return Err("Неверная позиция в очереди.".into());
+    };
+    if books[from_slot].id != expected || books[to_slot].id != target {
+        return Err("Очередь уже изменилась.".into());
+    }
+    if index == to {
+        return Ok(false);
+    }
+    let mut visible: Vec<AbsBook> = slots.iter().map(|&i| books[i].clone()).collect();
+    let moved = visible.remove(index);
+    visible.insert(to, moved);
+    for (slot, book) in slots.into_iter().zip(visible.into_iter()) {
+        books[slot] = book;
+    }
+    Ok(true)
+}
+
+fn resolve_queue_target(
+    st: &State,
+    index: usize,
+    expected: Option<&str>,
+) -> Result<(AbsBook, Option<f64>, Option<String>), String> {
+    if showing_chapters(st)
+        && let Some(cur_id) = st.current_book_id.as_deref()
+        && let Some(book) = st.books.iter().find(|b| b.id == cur_id)
+        && let Some(chs) = st.chapters_cache.get(cur_id)
+    {
+        let remaining: Vec<&AbsChapter> = chs.iter().filter(|c| c.start > st.pos + 2.0).collect();
+        let Some(&ch) = remaining.get(index) else {
+            return Err("Неверный номер главы в очереди.".into());
+        };
+        let wire_id = format!("{}#t={}", book.id, ch.start.round() as i64);
+        if let Some(exp) = expected
+            && !exp.is_empty()
+            && exp != wire_id
+        {
+            return Err("Очередь уже изменилась.".into());
+        }
+        return Ok((book.clone(), Some(ch.start), Some(ch.title.clone())));
+    }
+    let active = st.phase != Phase::Idle;
+    let slots = visible_book_indices(&st.books, st.current_book_id.as_deref(), active);
+    let Some(&slot) = slots.get(index) else {
+        return Err("Неверная позиция в очереди.".into());
+    };
+    let book = &st.books[slot];
+    if let Some(exp) = expected
+        && !exp.is_empty()
+        && exp != book.id
+    {
+        return Err("Очередь уже изменилась.".into());
+    }
+    Ok((book.clone(), None, None))
 }
 
 fn build_snapshot(st: &State) -> Value {
@@ -351,10 +476,10 @@ fn build_snapshot(st: &State) -> Value {
     } else {
         empty_track()
     };
-    let next: Vec<Value> = if active
+    let in_chapters = showing_chapters(st);
+    let next: Vec<Value> = if in_chapters
         && let Some(b) = current
         && let Some(chs) = st.chapters_cache.get(&b.id)
-        && chs.len() > 1
     {
         let link = book_link(b);
         let art = book_art(st, b);
@@ -363,10 +488,10 @@ fn build_snapshot(st: &State) -> Value {
             .map(|c| chapter_to_track(b, c, &link, &art))
             .collect()
     } else {
-        st.books
-            .iter()
-            .filter(|b| !active || Some(b.id.as_str()) != st.current_book_id.as_deref())
-            .map(|b| {
+        visible_book_indices(&st.books, st.current_book_id.as_deref(), active)
+            .into_iter()
+            .map(|i| {
+                let b = &st.books[i];
                 let pct = book_progress_label(st, b);
                 let art = book_art(st, b);
                 book_to_track(b, None, b.duration, &book_link(b), pct.as_deref(), &art)
@@ -400,9 +525,9 @@ fn build_snapshot(st: &State) -> Value {
         "pos": if active { st.pos } else { 0.0 },
         "dur": if active { st.dur.max(0.0).round() as i64 } else { 0 },
         "next": next,
-        "queue": st.books.len().saturating_sub(usize::from(active)),
+        "queue": next.len(),
         "wave": false,
-        "can_reorder": false,
+        "can_reorder": !in_chapters && next.len() > 1,
         "repeat_mode": "off",
         "radio": false,
         "repeat": false,
@@ -438,6 +563,7 @@ struct AbsPlugin {
     pause_rewind_sec: Arc<AtomicU32>,
     data_dir: PathBuf,
     generation_seq: Arc<AtomicU64>,
+    library_gen_seq: Arc<AtomicU64>,
 }
 
 impl AbsPlugin {
@@ -463,29 +589,102 @@ impl AbsPlugin {
             pause_rewind_sec: Arc::new(AtomicU32::new(rewind.to_bits())),
             data_dir,
             generation_seq: Arc::new(AtomicU64::new(1)),
+            library_gen_seq: Arc::new(AtomicU64::new(1)),
         };
 
         if let Some(cfg) = config {
-            let state_arc = plugin.state.clone();
-            tokio::spawn(async move {
-                if let Ok((lib_name, books)) = abs::fetch_library(&cfg).await {
-                    let srv_prog = abs::fetch_all_progress(&cfg).await;
-                    let covers = load_cover_map(&cfg, &books).await;
-                    let mut st = state_arc.lock().unwrap();
-                    st.library_name = lib_name;
-                    st.books = books;
-                    st.server_progress = srv_prog;
-                    st.cover_cache = covers;
-                    eprintln!(
-                        "audiobookshelf: loaded {} books from '{}' ({} covers)",
-                        st.books.len(),
-                        st.library_name,
-                        st.cover_cache.len()
-                    );
-                }
-            });
+            plugin.spawn_library_load(cfg, false);
         }
         plugin
+    }
+
+    fn spawn_library_load(&self, cfg: AbsConfig, clear_chapters: bool) {
+        let my_gen = self.library_gen_seq.fetch_add(1, Ordering::Relaxed);
+        self.state.lock().unwrap().library_gen = my_gen;
+        let state_arc = self.state.clone();
+        let host = self.host.clone();
+        let data_dir = self.data_dir.clone();
+        tokio::spawn(async move {
+            let mut attempt = 0usize;
+            loop {
+                attempt += 1;
+                match abs::fetch_library(&cfg).await {
+                    Ok((lib_name, books)) => {
+                        let srv_prog = abs::fetch_all_progress(&cfg).await;
+                        let saved_order = load_book_order(&data_dir);
+                        let ordered_books = apply_saved_book_order(books, &saved_order);
+                        let count = ordered_books.len();
+                        let remote = {
+                            let mut st = state_arc.lock().unwrap();
+                            if st.library_gen != my_gen {
+                                return;
+                            }
+                            st.library_name = lib_name.clone();
+                            st.books = ordered_books.clone();
+                            st.server_progress = srv_prog;
+                            if clear_chapters {
+                                st.chapters_cache.clear();
+                            }
+                            if st.phase == Phase::Idle {
+                                st.error.clear();
+                            }
+                            build_remote_state(&st)
+                        };
+                        eprintln!(
+                            "audiobookshelf: loaded {count} books from '{lib_name}' (attempt {attempt})"
+                        );
+                        let _ = host.call("music.state", remote, Duration::from_secs(2)).await;
+
+                        let covers = load_cover_map(&cfg, &ordered_books).await;
+                        let cover_count = covers.len();
+                        let mut st = state_arc.lock().unwrap();
+                        if st.library_gen == my_gen {
+                            st.cover_cache = covers;
+                            eprintln!("audiobookshelf: cached {cover_count} covers");
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        let delay = library_retry_delay(attempt);
+                        eprintln!(
+                            "audiobookshelf: library load failed (attempt {attempt}): {err}; retrying in {}s",
+                            delay.as_secs()
+                        );
+                        let remote = {
+                            let mut st = state_arc.lock().unwrap();
+                            if st.library_gen != my_gen {
+                                return;
+                            }
+                            if st.books.is_empty() && st.phase == Phase::Idle {
+                                st.error = err;
+                                Some(build_remote_state(&st))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(remote) = remote {
+                            let _ = host.call("music.state", remote, Duration::from_secs(2)).await;
+                        }
+                        tokio::time::sleep(delay).await;
+                        if state_arc.lock().unwrap().library_gen != my_gen {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    async fn ensure_library_loaded(&self) {
+        let should_fetch = {
+            let st = self.state.lock().unwrap();
+            st.books.is_empty() && st.config.is_some()
+        };
+        if should_fetch
+            && let Err(e) = self.refresh_now().await
+        {
+            eprintln!("audiobookshelf: on-demand library load failed: {e}");
+        }
     }
 
     fn update_effective_gain(&self) {
@@ -927,16 +1126,38 @@ impl AbsPlugin {
             .config
             .clone()
             .ok_or("укажите адрес сервера и API-ключ Audiobookshelf в настройках плагина")?;
+        let start_gen = self.library_gen_seq.load(Ordering::Relaxed);
         let (lib_name, books) = abs::fetch_library(&cfg).await?;
         let srv_prog = abs::fetch_all_progress(&cfg).await;
-        let covers = load_cover_map(&cfg, &books).await;
-        let count = books.len();
-        let mut st = self.state.lock().unwrap();
-        st.library_name = lib_name.clone();
-        st.books = books;
-        st.server_progress = srv_prog;
-        st.cover_cache = covers;
-        st.chapters_cache.clear();
+        let saved_order = load_book_order(&self.data_dir);
+        let ordered_books = apply_saved_book_order(books, &saved_order);
+        let count = ordered_books.len();
+        let covers_books = ordered_books.clone();
+        let my_gen = {
+            let mut st = self.state.lock().unwrap();
+            // Do not overwrite if configure() changed settings while this request was in flight.
+            if self.library_gen_seq.load(Ordering::Relaxed) != start_gen {
+                return Ok((lib_name, count));
+            }
+            let new_gen = self.library_gen_seq.fetch_add(1, Ordering::Relaxed);
+            st.library_gen = new_gen;
+            st.library_name = lib_name.clone();
+            st.books = ordered_books;
+            st.server_progress = srv_prog;
+            st.chapters_cache.clear();
+            if st.phase == Phase::Idle {
+                st.error.clear();
+            }
+            new_gen
+        };
+        let state_arc = self.state.clone();
+        tokio::spawn(async move {
+            let covers = load_cover_map(&cfg, &covers_books).await;
+            let mut st = state_arc.lock().unwrap();
+            if st.library_gen == my_gen {
+                st.cover_cache = covers;
+            }
+        });
         Ok((lib_name, count))
     }
 
@@ -982,6 +1203,76 @@ impl AbsPlugin {
         build_remote_state(&self.state.lock().unwrap())
     }
 
+    fn render_widget(&self) -> Value {
+        let st = self.state.lock().unwrap();
+        let (badge, accent) = match st.phase {
+            Phase::Playing => ("Играет", "ok"),
+            Phase::Paused => ("Пауза", "warn"),
+            Phase::Idle if !st.error.is_empty() => ("Ошибка", "bad"),
+            Phase::Idle => ("Готов", ""),
+        };
+        if st.books.is_empty() {
+            return json!({
+                "title": "Аудиокниги",
+                "badge": badge,
+                "accent": accent,
+                "blocks": [{
+                    "type": "text",
+                    "text": if !st.error.is_empty() { st.error.as_str() } else { "Библиотека пуста или сервер не настроен." },
+                    "muted": st.error.is_empty()
+                }]
+            });
+        }
+        let target = st
+            .current_book_id
+            .as_deref()
+            .and_then(|id| st.books.iter().find(|b| b.id == id))
+            .or_else(|| st.books.first());
+        let Some(book) = target else {
+            return json!({ "title": "Аудиокниги", "badge": badge, "accent": accent, "blocks": [] });
+        };
+        let is_cur = st.phase != Phase::Idle && st.current_book_id.as_deref() == Some(book.id.as_str());
+        let (srv_pos, finished) = st.server_progress.get(&book.id).copied().unwrap_or((0.0, false));
+        let local_pos = st.progress.get(&book.id).map_or(0.0, |p| p.pos_sec);
+        let pos = if is_cur { st.pos.max(0.0) } else { srv_pos.max(local_pos) };
+        let dur = if is_cur { st.dur.max(book.duration) } else { book.duration };
+        let pct_label = abs::format_progress_pct(pos, dur, finished && !is_cur).unwrap_or_else(|| "0%".into());
+
+        let mut blocks: Vec<Value> = vec![json!({
+            "type": "stat",
+            "value": book.title,
+            "label": book.display_author(),
+            "hint": if is_cur { "" } else { "последняя / первая в списке" },
+            "tone": if st.phase == Phase::Playing { "ok" } else { "" }
+        })];
+        if dur > 1.0 {
+            blocks.push(json!({
+                "type": "progress",
+                "label": "Прогресс",
+                "value": pos.min(dur).round() as i64,
+                "max": dur.round() as i64,
+                "hint": pct_label
+            }));
+        }
+        let mut actions: Vec<Value> = Vec::new();
+        if st.phase == Phase::Playing {
+            actions.push(json!({ "label": "-30 с", "action": "rewind" }));
+            actions.push(json!({ "label": "Пауза", "action": "pause", "primary": true }));
+            actions.push(json!({ "label": "+30 с", "action": "forward" }));
+            actions.push(json!({ "label": "Стоп", "action": "stop", "danger": true }));
+        } else {
+            actions.push(json!({ "label": "Продолжить", "action": "play", "primary": true }));
+        }
+        blocks.push(json!({ "type": "actions", "items": actions }));
+        json!({
+            "title": "Аудиокниги",
+            "subtitle": format!("Книг: {}", st.books.len()),
+            "badge": badge,
+            "accent": accent,
+            "blocks": blocks
+        })
+    }
+
     async fn handle_music(&self, params: &Value) -> Value {
         let op = params["op"].as_str().unwrap_or("");
         let args = &params["args"];
@@ -996,10 +1287,12 @@ impl AbsPlugin {
             }
             "queue" => ok(self.queue_state()),
             "library" => {
-                if args["refresh"] == true
-                    && let Err(e) = self.refresh_now().await
-                {
-                    eprintln!("audiobookshelf: library refresh failed: {e}");
+                if args["refresh"] == true {
+                    if let Err(e) = self.refresh_now().await {
+                        eprintln!("audiobookshelf: library refresh failed: {e}");
+                    }
+                } else {
+                    self.ensure_library_loaded().await;
                 }
                 let playlists: Vec<Value> = {
                     let st = self.state.lock().unwrap();
@@ -1049,6 +1342,7 @@ impl AbsPlugin {
                 }))
             }
             "playlist_items" => {
+                self.ensure_library_loaded().await;
                 let pl_id = args["id"].as_str().unwrap_or("").trim();
                 let refresh = args["refresh"] == true;
                 let (book, link) = {
@@ -1097,6 +1391,7 @@ impl AbsPlugin {
                 ok(json!({ "title": book.title, "items": items, "tracks": items }))
             }
             "play_playlist" => {
+                self.ensure_library_loaded().await;
                 let pl_id = args["id"].as_str().unwrap_or("").trim();
                 let idx_opt = args["index"].as_u64().map(|n| n as usize);
                 let book = {
@@ -1124,6 +1419,7 @@ impl AbsPlugin {
                 ok(book_to_track(&book, None, book.duration, "", None, ""))
             }
             "search" => {
+                self.ensure_library_loaded().await;
                 let q = args["query"].as_str().unwrap_or("").trim();
                 let items: Vec<Value> = {
                     let st = self.state.lock().unwrap();
@@ -1144,6 +1440,7 @@ impl AbsPlugin {
                 ok(json!(items))
             }
             "play" => {
+                self.ensure_library_loaded().await;
                 let query = args["query"].as_str().unwrap_or("").trim();
                 let book = if is_generic_book_query(query) {
                     self.pick_resume_book()
@@ -1158,6 +1455,7 @@ impl AbsPlugin {
                 ok(book_to_track(&book, None, book.duration, "", None, ""))
             }
             "play_id" => {
+                self.ensure_library_loaded().await;
                 let raw_id = args["id"].as_str().unwrap_or("").trim();
                 let (book_id, start_sec) = parse_book_target(raw_id);
                 let found = self
@@ -1190,6 +1488,7 @@ impl AbsPlugin {
                 ok(self.remote_state())
             }
             "resume" => {
+                self.ensure_library_loaded().await;
                 let Some(book) = self.pick_resume_book() else {
                     return err("библиотека Audiobookshelf пуста".into());
                 };
@@ -1224,6 +1523,61 @@ impl AbsPlugin {
                 Ok(b) => ok(book_to_track(&b, None, b.duration, "", None, "")),
                 Err(e) => err(e),
             },
+            "queue_move" => {
+                let (Some(index), Some(to), Some(expected), Some(target)) = (
+                    args["index"].as_u64(),
+                    args["to"].as_u64(),
+                    args["expected"].as_str(),
+                    args["target"].as_str(),
+                ) else {
+                    return err("Укажите обе позиции и идентификаторы книг.".into());
+                };
+                let (snap, saved_ids) = {
+                    let mut st = self.state.lock().unwrap();
+                    if showing_chapters(&st) {
+                        return err("Порядок глав книги изменить нельзя.".into());
+                    }
+                    let cur_id = st.current_book_id.clone();
+                    let active = st.phase != Phase::Idle;
+                    let changed = match reorder_visible_books(
+                        &mut st.books,
+                        cur_id.as_deref(),
+                        active,
+                        index as usize,
+                        to as usize,
+                        expected,
+                        target,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => return err(e),
+                    };
+                    let ids = changed.then(|| st.books.iter().map(|b| b.id.clone()).collect::<Vec<_>>());
+                    (build_snapshot(&st), ids)
+                };
+                if let Some(ids) = saved_ids {
+                    save_book_order(&self.data_dir, &ids);
+                }
+                ok(snap)
+            }
+            "queue_play" => {
+                let Some(index) = args["index"].as_u64() else {
+                    return err("Неверный номер в очереди.".into());
+                };
+                let expected = args["expected"].as_str();
+                let resolved = {
+                    let st = self.state.lock().unwrap();
+                    resolve_queue_target(&st, index as usize, expected)
+                };
+                let (book, start_sec, ch_title) = match resolved {
+                    Ok(v) => v,
+                    Err(e) => return err(e),
+                };
+                self.launch_book(book.clone(), false, None, start_sec);
+                ok(book_to_track(&book, ch_title.as_deref(), book.duration, "", None, ""))
+            }
+            "unqueue" | "queue_remove" => {
+                err("Удалять и добавлять книги можно на сервере Audiobookshelf.".into())
+            }
             _ => ok(self.remote_state()),
         }
     }
@@ -1249,24 +1603,17 @@ impl Plugin for AbsPlugin {
         self.state.lock().unwrap().config = next_cfg.clone();
 
         if let Some(cfg) = next_cfg {
-            let state_arc = self.state.clone();
-            tokio::spawn(async move {
-                if let Ok((lib_name, books)) = abs::fetch_library(&cfg).await {
-                    let srv_prog = abs::fetch_all_progress(&cfg).await;
-                    let covers = load_cover_map(&cfg, &books).await;
-                    let mut st = state_arc.lock().unwrap();
-                    st.library_name = lib_name;
-                    st.books = books;
-                    st.server_progress = srv_prog;
-                    st.cover_cache = covers;
-                    st.chapters_cache.clear();
-                    eprintln!(
-                        "audiobookshelf: refreshed {} books ({} covers)",
-                        st.books.len(),
-                        st.cover_cache.len()
-                    );
-                }
-            });
+            self.spawn_library_load(cfg, true);
+        } else {
+            let next_gen = self.library_gen_seq.fetch_add(1, Ordering::Relaxed);
+            let mut st = self.state.lock().unwrap();
+            st.library_gen = next_gen;
+            st.library_name.clear();
+            st.books.clear();
+            st.server_progress.clear();
+            st.cover_cache.clear();
+            st.chapters_cache.clear();
+            st.error.clear();
         }
     }
 
@@ -1287,6 +1634,49 @@ impl Plugin for AbsPlugin {
                     Ok(Value::Null)
                 }
                 "music" => Ok(self.handle_music(&params).await),
+                "panel.widget.render" => {
+                    self.ensure_library_loaded().await;
+                    Ok(self.render_widget())
+                }
+                "panel.widget.action" => {
+                    let action = params["action"].as_str().unwrap_or("");
+                    let msg = match action {
+                        "play" => {
+                            self.ensure_library_loaded().await;
+                            let Some(book) = self.pick_resume_book() else {
+                                return Err("Библиотека Audiobookshelf пуста.".into());
+                            };
+                            self.launch_book(book.clone(), false, None, None);
+                            format!("Продолжаю «{}»", book.title)
+                        }
+                        "pause" => {
+                            self.halt(true);
+                            self.emit_state();
+                            "Пауза".into()
+                        }
+                        "stop" => {
+                            self.halt(false);
+                            self.emit_state();
+                            "Остановлено".into()
+                        }
+                        "rewind" => {
+                            let cur = self.state.lock().unwrap().pos;
+                            self.seek_global((cur - 30.0).max(0.0))?;
+                            "Назад 30 с".into()
+                        }
+                        "forward" => {
+                            let cur = self.state.lock().unwrap().pos;
+                            self.seek_global(cur + 30.0)?;
+                            "Вперёд 30 с".into()
+                        }
+                        _ => return Err(format!("Неизвестное действие виджета: {action}")),
+                    };
+                    let mut out = self.render_widget();
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("message".into(), json!(msg));
+                    }
+                    Ok(out)
+                }
                 "panel.action" => {
                     let action = params["action"].as_str().unwrap_or("");
                     match action {
@@ -1317,6 +1707,7 @@ impl Plugin for AbsPlugin {
                         return Ok(Value::Null);
                     }
                     if matches!(q.as_str(), "продолжи книгу" | "включи аудиокнигу" | "включи аудиокниги" | "включи книгу") {
+                        self.ensure_library_loaded().await;
                         let Some(book) = self.pick_resume_book() else {
                             return Ok(json!({ "handled": true, "answer": "Библиотека Audiobookshelf пуста." }));
                         };
@@ -1328,6 +1719,7 @@ impl Plugin for AbsPlugin {
                         }));
                     }
                     if matches!(q.as_str(), "начни книгу сначала" | "книгу сначала") {
+                        self.ensure_library_loaded().await;
                         let Some(book) = self.pick_resume_book() else {
                             return Ok(Value::Null);
                         };
@@ -1401,6 +1793,7 @@ impl Plugin for AbsPlugin {
                     if name != "audiobookshelf_list" {
                         return Ok(json!({ "error": "неизвестный инструмент" }));
                     }
+                    self.ensure_library_loaded().await;
                     let st = self.state.lock().unwrap();
                     if st.books.is_empty() {
                         return Ok(json!({ "result": "Библиотека Audiobookshelf пуста или сервер не настроен." }));
@@ -1477,5 +1870,90 @@ mod tests {
         assert_eq!(parse_book_target("abc-123"), ("abc-123", None));
         assert_eq!(parse_book_target("abc-123#t=10211"), ("abc-123", Some(10211.0)));
         assert_eq!(parse_book_target("abc-123#t=bad"), ("abc-123", None));
+    }
+
+    #[test]
+    fn backs_off_library_retry_delay_and_caps() {
+        assert_eq!(library_retry_delay(0), Duration::from_secs(2));
+        assert_eq!(library_retry_delay(1), Duration::from_secs(2));
+        assert_eq!(library_retry_delay(2), Duration::from_secs(5));
+        assert_eq!(library_retry_delay(3), Duration::from_secs(10));
+        assert_eq!(library_retry_delay(4), Duration::from_secs(20));
+        assert_eq!(library_retry_delay(5), Duration::from_secs(30));
+        assert_eq!(library_retry_delay(99), Duration::from_secs(30));
+    }
+
+    fn sample_books() -> Vec<AbsBook> {
+        ["b1", "b2", "b3", "b4"]
+            .into_iter()
+            .map(|id| AbsBook {
+                id: id.into(),
+                title: format!("Book {id}"),
+                author: "Author".into(),
+                narrator: String::new(),
+                duration: 600.0,
+                num_chapters: 1,
+                cover_url: String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn book_order_persists_appends_new_and_skips_active() {
+        let ordered = apply_saved_book_order(
+            sample_books(),
+            &["b3".into(), "gone".into(), "b1".into()],
+        );
+        let ids: Vec<&str> = ordered.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, vec!["b3", "b1", "b2", "b4"]);
+
+        let mut books = sample_books();
+        // Active is b2 -> visible queue is [b1, b3, b4].
+        assert!(reorder_visible_books(&mut books, Some("b2"), true, 2, 0, "b4", "b1").unwrap());
+        let after: Vec<&str> = books.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(after, vec!["b4", "b2", "b1", "b3"]);
+        assert!(reorder_visible_books(&mut books, Some("b2"), true, 0, 1, "wrong", "b1").is_err());
+    }
+
+    #[test]
+    fn snapshot_enables_reorder_for_books_and_disables_for_chapters() {
+        let mut st = State {
+            books: sample_books(),
+            phase: Phase::Idle,
+            ..State::default()
+        };
+        let idle_snap = build_snapshot(&st);
+        assert_eq!(idle_snap["can_reorder"], true);
+        assert_eq!(idle_snap["queue"], 4);
+
+        st.phase = Phase::Playing;
+        st.current_book_id = Some("b1".into());
+        st.pos = 10.0;
+        st.chapters_cache.insert(
+            "b1".into(),
+            vec![
+                AbsChapter { title: "Ch 1".into(), start: 0.0, end: 100.0 },
+                AbsChapter { title: "Ch 2".into(), start: 100.0, end: 200.0 },
+                AbsChapter { title: "Ch 3".into(), start: 200.0, end: 300.0 },
+            ],
+        );
+        let ch_snap = build_snapshot(&st);
+        assert_eq!(ch_snap["can_reorder"], false);
+        assert_eq!(ch_snap["queue"], 2);
+        let (picked, start, title) = resolve_queue_target(&st, 1, Some("b1#t=200")).unwrap();
+        assert_eq!(picked.id, "b1");
+        assert_eq!(start, Some(200.0));
+        assert_eq!(title.as_deref(), Some("Ch 3"));
+    }
+
+    #[test]
+    fn remote_state_marks_mixed_true() {
+        let st = State {
+            books: sample_books(),
+            current_book_id: Some("b1".into()),
+            phase: Phase::Playing,
+            ..State::default()
+        };
+        assert_eq!(build_remote_state(&st)["mixed"], true);
     }
 }
